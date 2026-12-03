@@ -48,6 +48,8 @@ class EnhancedERP:
         self.current_user = None
         self.user_permissions = {}
         
+        self.module_tabs = {}
+        self.module_loaders = {}
         # Create UI
         self.create_main_frame()
         self.create_menu()
@@ -242,6 +244,43 @@ class EnhancedERP:
             )'''
         ]
         
+        tables.extend([
+            """CREATE TABLE IF NOT EXISTS suppliers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                email TEXT, phone TEXT
+            )""",
+            """CREATE TABLE IF NOT EXISTS sales_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, order_number TEXT NOT NULL UNIQUE,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                order_date TEXT NOT NULL, expected_shipment TEXT,
+                status TEXT NOT NULL DEFAULT 'Draft',
+                payment_status TEXT NOT NULL DEFAULT 'Unpaid',
+                created_by INTEGER REFERENCES users(id), currency TEXT DEFAULT 'USD',
+                subtotal REAL NOT NULL DEFAULT 0, tax_amount REAL NOT NULL DEFAULT 0,
+                discount_amount REAL NOT NULL DEFAULT 0, total_amount REAL NOT NULL DEFAULT 0,
+                notes TEXT, created_at TEXT, updated_at TEXT, shipping_address TEXT
+            )""",
+            """CREATE TABLE IF NOT EXISTS sales_order_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL REFERENCES sales_orders(id),
+                product_id INTEGER NOT NULL REFERENCES products(id),
+                quantity REAL NOT NULL CHECK(quantity > 0), unit_price REAL NOT NULL,
+                discount_percent REAL NOT NULL DEFAULT 0, tax_percent REAL NOT NULL DEFAULT 0,
+                line_total REAL NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS invoices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, invoice_number TEXT NOT NULL UNIQUE,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                invoice_date TEXT NOT NULL, total_amount REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'Draft'
+            )""",
+            """CREATE TABLE IF NOT EXISTS payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                invoice_id INTEGER REFERENCES invoices(id), payment_date TEXT NOT NULL,
+                amount REAL NOT NULL, payment_method TEXT, reference TEXT
+            )"""
+        ])
         for table in tables:
             cursor.execute(table)
         
@@ -254,11 +293,12 @@ class EnhancedERP:
             ''', ('admin', self.hash_password('admin123'), 'Administrator', 'admin@erp.com', 'Admin', 
                  datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
             
+            admin_id = cursor.lastrowid
             # Set admin permissions
             cursor.execute('''
                 INSERT INTO permissions (user_id, module, can_view, can_create, can_edit, can_delete)
                 VALUES (?, ?, ?, ?, ?, ?)
-            ''', (1, 'all', 1, 1, 1, 1))
+            ''', (admin_id, 'all', 1, 1, 1, 1))
         
         self.conn.commit()
     
@@ -298,11 +338,9 @@ class EnhancedERP:
             ("🏭 Suppliers", self.show_suppliers),
             ("📦 Products", self.show_products),
             ("💰 Sales", self.show_sales),
-            ("🛒 Purchases", self.show_purchases),
             ("📋 Inventory", self.show_inventory),
             ("🧾 Invoices", self.show_invoices),
             ("📊 Reports", self.show_reports),
-            ("⚙ Settings", self.show_settings)
         ]
         
         for text, command in menu_buttons:
@@ -344,18 +382,18 @@ class EnhancedERP:
         self.notebook = ttk.Notebook(self.content_frame)
         self.notebook.pack(fill=tk.BOTH, expand=True)
         
-        # Create all tabs
+        # Create all supported tabs
         self.create_dashboard_tab()
         self.create_customers_tab()
         self.create_suppliers_tab()
         self.create_products_tab()
         self.create_sales_tab()
-        self.create_purchases_tab()
         self.create_inventory_tab()
         self.create_invoices_tab()
         self.create_reports_tab()
-        self.create_settings_tab()
         
+        self.module_tabs.update({'dashboard': self.dashboard_tab, 'customers': self.customers_tab})
+        self.module_loaders.update({'dashboard': self.load_dashboard_data, 'customers': self.load_customers})
         # Hide all tabs initially
         for tab in self.notebook.tabs():
             self.notebook.hide(tab)
@@ -385,7 +423,7 @@ class EnhancedERP:
         self.dash_end_date = DateEntry(date_frame, width=12, background='darkblue',
                                       foreground='white', borderwidth=2, date_pattern='y-mm-dd')
         self.dash_end_date.pack(side=tk.LEFT, padx=5)
-        self.dash_end_date.set_date(datetime.now()))
+        self.dash_end_date.set_date(datetime.now())
         
         ttk.Button(date_frame, text="Apply", command=self.load_dashboard_data,
                   style='Primary.TButton').pack(side=tk.LEFT, padx=5)
@@ -451,7 +489,7 @@ class EnhancedERP:
         
         # Recent activities frame
         activity_frame = ttk.LabelFrame(middle_frame, text="Recent Activities", style='TFrame')
-        activity_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=False, width=350)
+        activity_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=False)
         
         self.activity_tree = ttk.Treeview(activity_frame, columns=("time", "activity"), show="headings", height=10)
         self.activity_tree.heading("time", text="Time")
@@ -493,7 +531,7 @@ class EnhancedERP:
         
         # Stock alerts
         stock_frame = ttk.LabelFrame(bottom_frame, text="Stock Alerts", style='TFrame')
-        stock_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=False, width=350)
+        stock_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=False)
         
         self.stock_tree = ttk.Treeview(stock_frame, 
                                       columns=("product", "stock", "min_level"), 
@@ -515,6 +553,8 @@ class EnhancedERP:
     
     def load_dashboard_data(self):
         """Enhanced dashboard data loading with date range"""
+        if not self.require_permission('dashboard', 'view'):
+            return
         start_date = self.dash_start_date.get_date()
         end_date = self.dash_end_date.get_date()
         
@@ -534,7 +574,7 @@ class EnhancedERP:
             cursor.execute('''
                 SELECT COUNT(*) 
                 FROM customers 
-                WHERE created_at BETWEEN ? AND ?
+                WHERE date(created_at) BETWEEN ? AND ?
             ''', (start_date, end_date))
             self.dashboard_customers_value.config(text=cursor.fetchone()[0])
             
@@ -556,7 +596,7 @@ class EnhancedERP:
             self.dashboard_orders_value.config(text=cursor.fetchone()[0])
             
             # Revenue Growth (compared to previous period)
-            prev_start = start_date - timedelta(days=(end_date - start_date).days)
+            prev_start = start_date - timedelta(days=(end_date - start_date).days + 1)
             cursor.execute('''
                 SELECT COALESCE(SUM(total_amount), 0) 
                 FROM sales_orders 
@@ -595,6 +635,7 @@ class EnhancedERP:
             
             # Update chart
             self.sales_ax.clear()
+            self.sales_canvas.draw()
             if len(days) > 0:
                 self.sales_ax.plot(days, sales, marker='o', color=self.theme['primary'])
                 self.sales_ax.set_title('Daily Sales', fontsize=10)
@@ -675,6 +716,8 @@ class EnhancedERP:
     
     def show_sales_order_details(self, order_id):
         """Show sales order details in a new window"""
+        if not self.require_permission('sales', 'view'):
+            return
         dialog = tk.Toplevel(self.root)
         dialog.title(f"Sales Order #{order_id}")
         dialog.geometry("900x700")
@@ -709,7 +752,7 @@ class EnhancedERP:
         info_frame = ttk.LabelFrame(dialog, text="Customer Information", style='TFrame')
         info_frame.pack(fill=tk.X, padx=10, pady=5)
         
-        ttk.Label(info_frame, text=f"Customer: {order[17]}", style='Header.TLabel').pack(anchor=tk.W)
+        ttk.Label(info_frame, text=f"Customer: {order[-1]}", style='Header.TLabel').pack(anchor=tk.W)
         ttk.Label(info_frame, text=f"Order Date: {order[3]}").pack(anchor=tk.W)
         ttk.Label(info_frame, text=f"Expected Shipment: {order[4] or 'Not specified'}").pack(anchor=tk.W)
         
@@ -785,13 +828,15 @@ class EnhancedERP:
             ttk.Button(btn_frame, text="Mark as Completed", command=lambda: self.update_order_status(order_id, 'Completed'),
                       style='Success.TButton').pack(side=tk.LEFT, padx=5)
         
-        ttk.Button(btn_frame, text="Print", command=lambda: self.print_order(order_id),
+        ttk.Button(btn_frame, text="Export CSV", command=lambda: self.print_order(order_id),
                   style='Primary.TButton').pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="Close", command=dialog.destroy,
                   style='TButton').pack(side=tk.RIGHT, padx=5)
     
     def update_order_status(self, order_id, new_status):
         """Update order status in database"""
+        if not self.require_permission('sales', 'edit'):
+            return
         try:
             cursor = self.conn.cursor()
             cursor.execute('''
@@ -810,7 +855,8 @@ class EnhancedERP:
             self.conn.commit()
             
             # Refresh dashboard and sales tab
-            self.load_dashboard_data()
+            if self.allowed("dashboard"):
+                self.load_dashboard_data()
             if hasattr(self, 'sales_tree'):
                 self.load_sales_orders()
             
@@ -819,18 +865,18 @@ class EnhancedERP:
             messagebox.showerror("Error", f"Failed to update order status:\n{str(e)}")
     
     def print_order(self, order_id):
-        """Export order to PDF (simulated)"""
+        """Export order to CSV"""
+        if not self.require_permission('sales', 'view'):
+            return
         file_path = filedialog.asksaveasfilename(
-            defaultextension=".pdf",
-            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
-            initialfile=f"order_{order_id}.pdf"
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            initialfile=f"order_{order_id}.csv"
         )
         
         if file_path:
             try:
-                # In a real application, you would generate an actual PDF here
-                # For this example, we'll just create a CSV file
-                csv_path = file_path.replace('.pdf', '.csv')
+                csv_path = file_path
                 
                 cursor = self.conn.cursor()
                 cursor.execute('''
@@ -954,11 +1000,12 @@ class EnhancedERP:
         # Double click to view details
         self.customers_tree.bind("<Double-1>", lambda e: self.view_customer_details())
         
-        # Load initial data
-        self.load_customers()
+        # Load only after an authorized login.
     
     def load_customers(self):
         """Enhanced customer loading with filters"""
+        if not self.require_permission('customers', 'view'):
+            return
         search_term = self.customer_search_entry.get()
         status_filter = self.customer_status_filter.get()
         
@@ -1027,6 +1074,8 @@ class EnhancedERP:
     
     def view_customer_details(self):
         """Enhanced customer details view"""
+        if not self.require_permission('customers', 'view'):
+            return
         selected_item = self.customers_tree.focus()
         if not selected_item:
             messagebox.showwarning("Warning", "Please select a customer first")
@@ -1093,6 +1142,9 @@ class EnhancedERP:
             else:
                 ttk.Label(row_frame, text=value or "N/A").pack(side=tk.LEFT, fill=tk.X, expand=True)
         
+        # Do not expose financial and order information without sales and invoice access.
+        if not (self.allowed("sales") and self.allowed("invoices")):
+            return
         # Orders tab
         orders_tab = ttk.Frame(notebook)
         notebook.add(orders_tab, text="Orders")
@@ -1253,13 +1305,14 @@ class EnhancedERP:
                 return
             customer_id = self.customers_tree.item(selected_item)["values"][0]
         
-        # In a complete implementation, this would open the sales order form
-        # with the customer pre-selected
-        self.show_sales()
-        messagebox.showinfo("Info", f"Create new order for customer ID: {customer_id}")
+        if not self.require_permission("sales", "create"):
+            return
+        messagebox.showinfo("Not available", "Sales order creation is not implemented in this prototype.")
     
     def export_customers(self):
         """Export customers to CSV"""
+        if not self.require_permission('customers', 'view'):
+            return
         file_path = filedialog.asksaveasfilename(
             defaultextension=".csv",
             filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
@@ -1294,10 +1347,14 @@ class EnhancedERP:
     
     def add_customer(self):
         """Open add customer dialog"""
+        if not self.require_permission('customers', 'create'):
+            return
         self.customer_dialog("Add New Customer")
     
     def edit_customer(self, customer_id=None):
         """Open edit customer dialog"""
+        if not self.require_permission('customers', 'edit'):
+            return
         if not customer_id:
             selected_item = self.customers_tree.focus()
             if not selected_item:
@@ -1309,6 +1366,8 @@ class EnhancedERP:
     
     def customer_dialog(self, title, customer_id=None):
         """Enhanced customer add/edit dialog with validation"""
+        if not self.require_permission("customers", "edit" if customer_id else "create"):
+            return
         dialog = tk.Toplevel(self.root)
         dialog.title(title)
         dialog.geometry("700x800")
@@ -1448,6 +1507,8 @@ class EnhancedERP:
     
     def save_customer(self, customer_id, dialog):
         """Save customer with validation"""
+        if not self.require_permission("customers", "edit" if customer_id else "create"):
+            return
         try:
             # Validate required fields
             errors = []
@@ -1541,6 +1602,8 @@ class EnhancedERP:
     
     def delete_customer(self):
         """Delete customer with confirmation and checks"""
+        if not self.require_permission('customers', 'delete'):
+            return
         selected_item = self.customers_tree.focus()
         if not selected_item:
             messagebox.showwarning("Warning", "Please select a customer first")
@@ -1581,42 +1644,108 @@ class EnhancedERP:
         except Exception as e:
             messagebox.showerror("Error", f"Failed to delete customer:\n{str(e)}")
     
+    def allowed(self, module, action='view'):
+        if not self.current_user:
+            return False
+        if self.current_user[4] == 'Admin':
+            return True
+        permissions = self.user_permissions.get(module, {})
+        global_permissions = self.user_permissions.get('all', {})
+        return bool(permissions.get(action) or global_permissions.get(action))
+
+    def require_permission(self, module, action='view'):
+        if self.allowed(module, action) and self.allowed(module, 'view'):
+            return True
+        messagebox.showwarning("Access denied", "You do not have permission for this action.")
+        return False
+
+    def show_module(self, module):
+        if not self.require_permission(module):
+            return
+        tab = self.module_tabs[module]
+        self.notebook.add(tab)
+        self.notebook.select(tab)
+        self.module_loaders[module]()
+
+    def show_dashboard(self):
+        self.show_module('dashboard')
+
+    def show_customers(self):
+        self.show_module('customers')
+
+    def show_suppliers(self):
+        self.show_module('suppliers')
+
+    def show_products(self):
+        self.show_module('products')
+
+    def show_sales(self):
+        self.show_module('sales')
+
+    def show_inventory(self):
+        self.show_module('inventory')
+
+    def show_invoices(self):
+        self.show_module('invoices')
+
+    def show_reports(self):
+        self.show_module('reports')
+
+    def create_readonly_tab(self, module, title, columns, query):
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text=title)
+        self.module_tabs[module] = tab
+        ttk.Label(tab, text=title + " — record overview", style='Title.TLabel').pack(anchor=tk.W, padx=10, pady=10)
+        tree = ttk.Treeview(tab, columns=columns, show='headings')
+        for column in columns:
+            tree.heading(column, text=column.replace('_', ' ').title())
+            tree.column(column, width=125)
+        tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        def refresh():
+            if not self.require_permission(module):
+                return
+            rows = self.conn.execute(query).fetchall()
+            for item in tree.get_children():
+                tree.delete(item)
+            for row in rows:
+                tree.insert('', tk.END, values=row)
+        self.module_loaders[module] = refresh
+        ttk.Button(tab, text="Refresh", command=refresh).pack(anchor=tk.E, padx=10, pady=5)
+        return tree
+
     def create_suppliers_tab(self):
-        """Similar to customers tab but for suppliers"""
-        pass
-    
+        self.create_readonly_tab('suppliers', 'Suppliers', ('id','name','email','phone'),
+                                 'SELECT id,name,email,phone FROM suppliers ORDER BY name')
+
     def create_products_tab(self):
-        """Enhanced products management tab"""
-        pass
-    
+        self.create_readonly_tab('products', 'Products', ('sku','name','category','sale_price','stock'),
+                                 'SELECT sku,name,category,sale_price,current_stock FROM products ORDER BY name')
+
     def create_sales_tab(self):
-        """Enhanced sales order management"""
-        pass
-    
-    def create_purchases_tab(self):
-        """Enhanced purchase order management"""
-        pass
-    
+        self.sales_tree = self.create_readonly_tab('sales', 'Sales', ('id','order_number','date','customer','amount','status'),
+            'SELECT s.id,s.order_number,s.order_date,c.name,s.total_amount,s.status FROM sales_orders s JOIN customers c ON c.id=s.customer_id ORDER BY s.order_date DESC')
+        self.sales_tree.bind('<Double-1>', lambda e: self.view_order_from_tree(self.sales_tree))
+
+    def load_sales_orders(self):
+        self.module_loaders['sales']()
+
     def create_inventory_tab(self):
-        """Enhanced inventory management"""
-        pass
-    
+        self.create_readonly_tab('inventory', 'Inventory', ('product','movement','quantity','date'),
+            'SELECT p.name,m.movement_type,m.quantity,m.movement_date FROM inventory_movements m JOIN products p ON p.id=m.product_id ORDER BY m.movement_date DESC')
+
     def create_invoices_tab(self):
-        """Enhanced invoice management"""
-        pass
-    
+        self.create_readonly_tab('invoices', 'Invoices', ('number','customer','date','amount','status'),
+            'SELECT i.invoice_number,c.name,i.invoice_date,i.total_amount,i.status FROM invoices i JOIN customers c ON c.id=i.customer_id ORDER BY i.invoice_date DESC')
+
     def create_reports_tab(self):
-        """Enhanced reporting section"""
-        pass
-    
-    def create_settings_tab(self):
-        """Enhanced system settings"""
-        pass
-    
+        self.create_readonly_tab('reports', 'Reports', ('metric','count'),
+            "SELECT 'Customers',COUNT(*) FROM customers UNION ALL SELECT 'Products',COUNT(*) FROM products UNION ALL SELECT 'Sales orders',COUNT(*) FROM sales_orders UNION ALL SELECT 'Invoices',COUNT(*) FROM invoices")
+
     def show_login(self):
         """Show login dialog"""
         self.login_dialog = tk.Toplevel(self.root)
         self.login_dialog.title("ERP System Login")
+        self.login_dialog.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.login_dialog.geometry("400x300")
         self.login_dialog.resizable(False, False)
         
@@ -1700,17 +1829,16 @@ class EnhancedERP:
                         'delete': bool(row[4])
                     }
                 
-                # Show dashboard by default
-                self.show_dashboard()
                 self.login_dialog.destroy()
-                
-                # Enable all tabs for admin, others based on permissions
-                if user[4] == 'Admin':
-                    for tab in self.notebook.tabs():
-                        self.notebook.tab(tab, state='normal')
-                else:
-                    # Implement permission-based tab enabling
-                    pass
+                visible = []
+                for module, tab in self.module_tabs.items():
+                    if self.allowed(module):
+                        self.notebook.add(tab)
+                        visible.append(module)
+                    else:
+                        self.notebook.hide(tab)
+                if visible:
+                    self.show_module(visible[0])
                 
                 # Log the login
                 cursor.execute('''
@@ -1732,14 +1860,12 @@ class EnhancedERP:
             messagebox.showerror("Error", f"Login failed:\n{str(e)}")
     
     def refresh_current_tab(self):
-        """Refresh the currently selected tab"""
-        current_tab = self.notebook.select()
-        if current_tab == self.dashboard_tab:
-            self.load_dashboard_data()
-        elif current_tab == self.customers_tab:
-            self.load_customers()
-        # Add other tabs as needed
-    
+        current = self.notebook.select()
+        for module, tab in self.module_tabs.items():
+            if str(tab) == current and self.allowed(module):
+                self.module_loaders[module]()
+                return
+
     def logout(self):
         """Logout from the application"""
         if messagebox.askyesno("Logout", "Are you sure you want to logout?"):
@@ -1759,6 +1885,10 @@ class EnhancedERP:
             self.user_label.config(text="Not logged in")
             self.user_status_var.set("Not logged in")
             
+            # Close sensitive child windows before switching accounts.
+            for child in self.root.winfo_children():
+                if isinstance(child, tk.Toplevel):
+                    child.destroy()
             # Hide all tabs
             for tab in self.notebook.tabs():
                 self.notebook.hide(tab)
