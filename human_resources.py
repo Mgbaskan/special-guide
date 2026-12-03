@@ -317,7 +317,7 @@ class EnhancedERP:
         iterations = 600000
         salt = secrets.token_bytes(16)
         digest = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, iterations)
-        return f"pbkdf2_sha256$${iterations}$${salt.hex()}$${digest.hex()}"
+        return f"pbkdf2_sha256${iterations}${salt.hex()}${digest.hex()}"
 
     @staticmethod
     def verify_password(password, stored):
