@@ -1,7 +1,10 @@
 import sqlite3
 from datetime import datetime, timedelta
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
+import hashlib
+import hmac
+import secrets
 import webbrowser
 import csv
 from tkcalendar import DateEntry  # Requires pip install tkcalendar
@@ -39,8 +42,10 @@ class EnhancedERP:
             self.conn = sqlite3.connect('erp_advanced.db', check_same_thread=False)
             self.conn.execute("PRAGMA foreign_keys = ON")
             self.create_tables()
-        except sqlite3.Error as e:
-            messagebox.showerror("Database Error", f"Cannot connect to database:\n{str(e)}")
+        except (sqlite3.Error, RuntimeError) as e:
+            if hasattr(self, 'conn'):
+                self.conn.close()
+            messagebox.showerror("Setup Error", str(e))
             self.root.destroy()
             return
         
@@ -60,6 +65,7 @@ class EnhancedERP:
         self.show_login()
         
         # Bind keyboard shortcuts
+        self.root.protocol('WM_DELETE_WINDOW', self.on_closing)
         self.root.bind('<Control-q>', lambda e: self.on_closing())
         self.root.bind('<F5>', lambda e: self.refresh_current_tab())
     
@@ -287,10 +293,13 @@ class EnhancedERP:
         # Create initial admin user if not exists
         cursor.execute("SELECT COUNT(*) FROM users WHERE username='admin'")
         if cursor.fetchone()[0] == 0:
+            password = self.prompt_new_password('Create administrator password')
+            if password is None:
+                raise RuntimeError('Administrator setup cancelled.')
             cursor.execute('''
                 INSERT INTO users (username, password, name, email, role, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
-            ''', ('admin', self.hash_password('admin123'), 'Administrator', 'admin@erp.com', 'Admin', 
+            ''', ('admin', self.hash_password(password), 'Administrator', 'admin@erp.com', 'Admin', 
                  datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
             
             admin_id = cursor.lastrowid
@@ -302,11 +311,50 @@ class EnhancedERP:
         
         self.conn.commit()
     
-    def hash_password(self, password):
-        """Simple password hashing (in production use proper hashing like bcrypt)"""
-        import hashlib
-        return hashlib.sha256(password.encode()).hexdigest()
-    
+    @staticmethod
+    def hash_password(password):
+        """Versioned, salted PBKDF2 password storage."""
+        iterations = 600000
+        salt = secrets.token_bytes(16)
+        digest = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, iterations)
+        return f"pbkdf2_sha256$${iterations}$${salt.hex()}$${digest.hex()}"
+
+    @staticmethod
+    def verify_password(password, stored):
+        if not stored:
+            return False
+        try:
+            if stored.startswith('pbkdf2_sha256$'):
+                _, rounds, salt, digest = stored.split('$')
+                iterations = int(rounds)
+                if not 100000 <= iterations <= 2000000:
+                    return False
+                expected = bytes.fromhex(digest)
+                actual = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), bytes.fromhex(salt), iterations)
+                return hmac.compare_digest(actual, expected)
+            # Existing installations use an unsalted SHA-256 hash.
+            # Successful legacy logins must choose a new password.
+            return hmac.compare_digest(hashlib.sha256(password.encode('utf-8')).hexdigest(), stored)
+        except (ValueError, TypeError):
+            return False
+
+    def prompt_new_password(self, title):
+        parent = getattr(self, 'login_dialog', self.root)
+        while True:
+            password = simpledialog.askstring(title, "Enter a new password (at least 12 characters):", show='*', parent=parent)
+            if password is None:
+                return None
+            if len(password) < 12:
+                messagebox.showerror("Invalid password", "Use at least 12 characters.", parent=parent)
+                continue
+            confirmation = simpledialog.askstring(title, "Confirm the password:", show='*', parent=parent)
+            if confirmation is None:
+                return None
+            if not hmac.compare_digest(password.encode('utf-8'), confirmation.encode('utf-8')):
+                messagebox.showerror("Invalid password", "Passwords do not match.", parent=parent)
+                continue
+            return password
+
     def create_main_frame(self):
         """Create the main application frame"""
         self.main_frame = ttk.Frame(self.root)
@@ -381,6 +429,7 @@ class EnhancedERP:
         # Create a notebook for tabs with modern style
         self.notebook = ttk.Notebook(self.content_frame)
         self.notebook.pack(fill=tk.BOTH, expand=True)
+        self.notebook.bind('<<NotebookTabChanged>>', lambda event: self.refresh_current_tab())
         
         # Create all supported tabs
         self.create_dashboard_tab()
@@ -857,7 +906,7 @@ class EnhancedERP:
             # Refresh dashboard and sales tab
             if self.allowed("dashboard"):
                 self.load_dashboard_data()
-            if hasattr(self, 'sales_tree'):
+            if hasattr(self, 'sales_tree') and self.allowed('sales'):
                 self.load_sales_orders()
             
             messagebox.showinfo("Success", f"Order status updated to {new_status}")
@@ -1801,14 +1850,130 @@ class EnhancedERP:
         cursor = self.conn.cursor()
         try:
             cursor.execute('''
-                SELECT id, username, name, email, role 
-                FROM users 
-                WHERE username=? AND password=? AND is_active=1
-            ''', (username, self.hash_password(password)))
+                SELECT id, username, name, email, role, password
+                FROM users
+                WHERE username=? AND is_active=1
+            ''', (username,))
             
             user = cursor.fetchone()
             
-            if user:
+            if user and self.verify_password(password, user[5]):
+                if not user[5].startswith('pbkdf2_sha256
+                self.user_label.config(text=f"Welcome, {user[2]}")
+                self.user_status_var.set(f"Logged in as {user[2]} ({user[4]})")
+                
+                # Load user permissions
+                cursor.execute('''
+                    SELECT module, can_view, can_create, can_edit, can_delete
+                    FROM permissions
+                    WHERE user_id=?
+                ''', (user[0],))
+                
+                self.user_permissions = {}
+                for row in cursor.fetchall():
+                    self.user_permissions[row[0]] = {
+                        'view': bool(row[1]),
+                        'create': bool(row[2]),
+                        'edit': bool(row[3]),
+                        'delete': bool(row[4])
+                    }
+                
+                self.login_dialog.destroy()
+                visible = []
+                for module, tab in self.module_tabs.items():
+                    if self.allowed(module):
+                        self.notebook.add(tab)
+                        visible.append(module)
+                    else:
+                        self.notebook.hide(tab)
+                if visible:
+                    self.show_module(visible[0])
+                
+                # Log the login
+                cursor.execute('''
+                    UPDATE users SET last_login=? WHERE id=?
+                ''', (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), user[0]))
+                
+                cursor.execute('''
+                    INSERT INTO audit_log (user_id, action, table_name, record_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (user[0], 'login', 'users', user[0], 
+                     datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                
+                self.conn.commit()
+                
+                self.status_var.set("Login successful")
+            else:
+                messagebox.showerror("Error", "Invalid username or password")
+        except Exception as e:
+            messagebox.showerror("Error", f"Login failed:\n{str(e)}")
+    
+    def refresh_current_tab(self):
+        current = self.notebook.select()
+        for module, tab in self.module_tabs.items():
+            if str(tab) == current and self.allowed(module):
+                self.module_loaders[module]()
+                return
+
+    def logout(self):
+        """Logout from the application"""
+        if messagebox.askyesno("Logout", "Are you sure you want to logout?"):
+            # Log the logout
+            if self.current_user:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                    INSERT INTO audit_log (user_id, action, table_name, record_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (self.current_user[0], 'logout', 'users', self.current_user[0], 
+                     datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                self.conn.commit()
+            
+            # Reset UI
+            self.current_user = None
+            self.user_permissions = {}
+            self.user_label.config(text="Not logged in")
+            self.user_status_var.set("Not logged in")
+            
+            # Close sensitive child windows before switching accounts.
+            for child in self.root.winfo_children():
+                if isinstance(child, tk.Toplevel):
+                    child.destroy()
+            # Hide all tabs
+            for tab in self.notebook.tabs():
+                self.notebook.hide(tab)
+            
+            # Show login dialog
+            self.show_login()
+    
+    def on_closing(self):
+        """Handle window closing event"""
+        if messagebox.askokcancel("Quit", "Do you want to quit the application?"):
+            if self.current_user:
+                # Log the logout if user was logged in
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                    INSERT INTO audit_log (user_id, action, table_name, record_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (self.current_user[0], 'logout', 'users', self.current_user[0], 
+                     datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                self.conn.commit()
+            
+            self.conn.close()
+            self.root.destroy()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = EnhancedERP(root)
+    root.mainloop()):
+                    new_password = self.prompt_new_password('Update legacy password')
+                    if new_password is None:
+                        return
+                    if hmac.compare_digest(password.encode('utf-8'), new_password.encode('utf-8')):
+                        messagebox.showerror('Invalid password', 'Choose a different password.')
+                        return
+                    cursor.execute('UPDATE users SET password=? WHERE id=?', (self.hash_password(new_password), user[0]))
+                    self.conn.commit()
+                user = user[:5]
                 self.current_user = user
                 self.user_label.config(text=f"Welcome, {user[2]}")
                 self.user_status_var.set(f"Logged in as {user[2]} ({user[4]})")
