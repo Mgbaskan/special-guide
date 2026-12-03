@@ -18,7 +18,8 @@ Special Guide explores a desktop-based enterprise resource planning (ERP) workfl
 - Customer records, filtering, editing and CSV export
 - Dashboard with operational summaries and Matplotlib charts
 - Local SQLite storage with schema initialization
-- Login interface, user records and audit logging
+- First-run administrator password setup, salted PBKDF2 authentication, module permissions and audit logging
+- Read-only supplier, product, sales, inventory, invoice and report views
 - A shared desktop UI theme and keyboard shortcuts
 
 ## Getting started
@@ -32,7 +33,7 @@ python -m pip install tkcalendar matplotlib
 python human_resources.py
 ```
 
-The application initializes `erp_advanced.db` locally.
+The application initializes `erp_advanced.db` locally. On first launch, choose an administrator password of at least 12 characters and sign in as `admin`. Existing SHA-256 password records require a new password after successful authentication. Back up existing databases before upgrading.
 
 ## Project structure
 
@@ -43,7 +44,7 @@ The application initializes `erp_advanced.db` locally.
 
 ## Current scope
 
-This is a prototype, not a production ERP. Several planned modules (including purchasing, inventory, invoicing and reporting) have incomplete UI implementations. Role-based permission enforcement is also incomplete. Review authentication and data handling before using real business or personal data.
+This is a prototype, not a production ERP. Customer management and dashboard workflows are the primary implemented scope. Supplier, product, sales, inventory, invoice and report screens expose read-only data; sales order creation, purchasing, full inventory/invoicing workflows and administrative settings are not implemented. Module and action permission checks are enforced in the UI; local SQLite access remains outside this security boundary. The full GUI and existing database upgrades still require integration testing. Do not use real business or personal data until validated.
 
 ## License
 
